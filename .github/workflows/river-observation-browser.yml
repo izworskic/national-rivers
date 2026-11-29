@@ -1,0 +1,26 @@
+name: National river observation browser acceptance
+on:
+  pull_request:
+    paths:
+      - public/national-tools/rivers/**
+      - public/assets/river-observation-evidence.js
+      - api/national-rivers.js
+      - scripts/verify-river-observations-browser.cjs
+      - .github/workflows/river-observation-browser.yml
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --prefix "$RUNNER_TEMP/river-browser" --no-save --package-lock=false playwright@1.58.2
+      - run: node scripts/verify-river-observations-browser.cjs
+        env:
+          NODE_PATH: ${{ runner.temp }}/river-browser/node_modules

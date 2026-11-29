@@ -246,6 +246,8 @@ function normalize(payload, sites) {
     gage_height_ft: null,
     water_temp_f: null,
     measured_at: null,
+    latest_observed_at: null,
+    observation_times: {},
     flow_6h_ago: null,
     flow_24h_ago: null,
     trend_percent_6h: null,
@@ -270,11 +272,13 @@ function normalize(payload, sites) {
     if (!points.length) continue;
     const last = points.at(-1);
     const gauge = by.get(id);
-    if (!gauge.measured_at || Date.parse(last.time) > Date.parse(gauge.measured_at)) gauge.measured_at = last.time;
+    if (!gauge.latest_observed_at || Date.parse(last.time) > Date.parse(gauge.latest_observed_at)) gauge.latest_observed_at = last.time;
     const parameter = code(series);
 
     if (parameter === PARAMETERS.discharge) {
       gauge.discharge_cfs = last.value;
+      gauge.measured_at = last.time; // Public flow-age contract: discharge only.
+      gauge.observation_times.discharge_cfs = last.time;
       const old6 = atAgo(points, 6, last.time);
       const old24 = atAgo(points, 24, last.time);
       gauge.flow_6h_ago = old6?.value ?? null;
@@ -285,6 +289,7 @@ function normalize(payload, sites) {
     }
     if (parameter === PARAMETERS.gageHeight) {
       gauge.gage_height_ft = last.value;
+      gauge.observation_times.gage_height_ft = last.time;
       const old24 = atAgo(points, 24, last.time);
       gauge.gage_height_change_24h_ft = changeAbsolute(last.value, old24?.value, 2);
       gauge.stage_series_24h = sampleSeries(points);
@@ -293,6 +298,7 @@ function normalize(payload, sites) {
       const summary = sensorSummary(series, { transform: (value) => toFahrenheit(value, unit(series)), unit: "°F", decimals: 1 });
       gauge.sensors.water_temperature = summary;
       gauge.water_temp_f = summary?.value ?? null;
+      if(summary)gauge.observation_times.water_temp_f=summary.measured_at;
     }
     if (parameter === PARAMETERS.turbidity) {
       gauge.sensors.turbidity = sensorSummary(series, { percentChange: true, decimals: 2 });
@@ -364,6 +370,7 @@ function mergeEnrichment(core, enrichment) {
     return {
       ...gauge,
       water_temp_f: extra.water_temp_f,
+      observation_times: {...gauge.observation_times,...(extra.observation_times?.water_temp_f?{water_temp_f:extra.observation_times.water_temp_f}:{})},
       sensors: extra.sensors,
       sensor_availability: extra.sensor_availability,
     };

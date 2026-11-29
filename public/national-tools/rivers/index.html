@@ -448,10 +448,12 @@ body[data-editorial-tool-ui] :focus-visible{outline:3px solid var(--editorial-gr
 
 <script src="/assets/paddle-window.js"></script>
 <script src="/assets/river-viz.js?v=20261120"></script>
+<script src="/assets/river-observation-evidence.js?v=20261129-1"></script>
 <script>
 document.addEventListener("DOMContentLoaded",function(){
  const N=window.NationalTools,form=document.getElementById("loc");
  let activeLens="general",currentLocation=null,currentDiscovery=null,currentRadius=50,currentFilter="",detailRequestId=0;
+ let detailEvidence=null,detailSignature=null;
  const scrollMotion=window.matchMedia&&window.matchMedia("(prefers-reduced-motion: reduce)").matches?"auto":"smooth";
  function flow(v){return v==null?"Unavailable":Math.round(v).toLocaleString()+" cfs"}
  function stage(v){return v==null?"Unavailable":Number(v).toFixed(2)+" ft"}
@@ -482,7 +484,7 @@ document.addEventListener("DOMContentLoaded",function(){
      '<p class="river-band-note">Observed readings only. The vertical scale fits the observed range.'+(m.gaps?' '+m.gaps+' gap'+(m.gaps===1?'':'s')+' in reporting are not connected.':'')+'</p></figure>';
  }
  function historyComparison(g){
-   const h=g.historical_daily_flow,v=Number(g.discharge_cfs);
+   const h=g.historical_daily_flow,v=g.discharge_cfs;
    if(!h||!Number.isFinite(v)||![h.p10,h.p25,h.p50,h.p75,h.p90].every(x=>Number.isFinite(Number(x))))return {label:"Historical comparison unavailable",code:"unknown",confidence:"low"};
    if(v<Number(h.p10))return {label:"Very low for this date",code:"very-low",confidence:"high"};
    if(v<Number(h.p25))return {label:"Low for this date",code:"low",confidence:"high"};
@@ -493,7 +495,7 @@ document.addEventListener("DOMContentLoaded",function(){
  function historical(g,loading){
    if(loading)return '<p class="small">Loading approved same-date USGS historical percentiles…</p>';
    const h=g.historical_daily_flow;
-   if(!h)return '<p class="small">Approved same-date USGS historical percentiles are unavailable for this gauge.</p>';
+   if(!h||g.discharge_cfs==null)return '<p class="small">Approved same-date comparison requires a current discharge observation and historical percentiles.</p>';
    const comparison=g.historical_comparison||historyComparison(g);
    const m=window.RiverFlowViz?.historicalModel(h,g.discharge_cfs);
    if(!m)return '<p class="small">A reliable same-date percentile display is unavailable for this gauge.</p>';
@@ -636,7 +638,7 @@ document.addEventListener("DOMContentLoaded",function(){
    const wt=sensor(g,"water_temperature");
    return '<article class="river-card primary"><div class="river-title"><div><span class="tool-kicker">'+g.distance_miles.toFixed(1)+' mi from search point</span><h3>'+N.esc(g.name)+'</h3></div><span class="pill '+(g.stale?"danger":"")+'">'+(g.age_minutes==null?"age unknown":g.age_minutes+" min old")+'</span></div>'+
    '<div class="metrics"><div class="metric river-flow-metric"><b>'+flow(g.discharge_cfs)+'</b><span>Observed discharge · '+N.esc(trend(g))+'</span></div><div class="metric"><b>'+stage(g.gage_height_ft)+'</b><span>gage height</span></div><div class="metric"><b>'+temp(wt?.value??g.water_temp_f)+'</b><span>water temperature'+(wt?" · monitored":" · unavailable")+'</span></div></div>'+
-   hydrograph(g.flow_series_24h)+primaryIntelligence(g,d,loading)+historical(g,loading)+nwps(g,loading)+
+   (g.fresh?hydrograph(g.flow_series_24h):'<p class="river-chart-empty">Current flow trace withheld because the latest discharge is expired or unavailable.</p>')+primaryIntelligence(g,d,loading)+historical(g,loading)+nwps(g,loading)+
    '<div class="map-actions"><button type="button" class="map-btn" data-map-id="'+N.esc(g.id)+'">Show selected monitoring point on map</button></div></article>';
  }
  function setMap(g){
@@ -644,7 +646,8 @@ document.addEventListener("DOMContentLoaded",function(){
    const lat=Number(g.latitude),lon=Number(g.longitude),span=.08;
    const bbox=[lon-span,lat-span,lon+span,lat+span].join(",");
    const frame=document.getElementById("river-map-frame"),shell=document.getElementById("river-map");
-   frame.src="https://www.openstreetmap.org/export/embed.html?bbox="+encodeURIComponent(bbox)+"&layer=mapnik&marker="+encodeURIComponent(lat+","+lon);
+   const mapUrl="https://www.openstreetmap.org/export/embed.html?bbox="+encodeURIComponent(bbox)+"&layer=mapnik&marker="+encodeURIComponent(lat+","+lon);
+   if(frame.getAttribute("src")!==mapUrl)frame.src=mapUrl;
    document.getElementById("map-gauge-name").textContent=g.name;
    document.getElementById("map-open").href="https://www.openstreetmap.org/?mlat="+encodeURIComponent(lat)+"&mlon="+encodeURIComponent(lon)+"#map=13/"+encodeURIComponent(lat)+"/"+encodeURIComponent(lon);
     document.getElementById("map-google").href="https://www.google.com/maps/search/?api=1&query="+encodeURIComponent(lat+","+lon);
@@ -730,6 +733,21 @@ document.addEventListener("DOMContentLoaded",function(){
    });
  }
  function renderDetail(d,loc,loading){
+   detailEvidence={d,loc,loading,requestId:detailRequestId};
+   detailSignature=null;refreshDetailEvidence();
+ }
+ function refreshDetailEvidence(){
+   if(!detailEvidence||detailEvidence.requestId!==detailRequestId||detailEvidence.loc!==currentLocation)return;
+   const {d,loc,loading}=detailEvidence;
+   const projected={...d,gauges:(d.gauges||[]).map(g=>window.RiverObservationEvidence.project(g))};
+   const key=JSON.stringify(projected.gauges.map(g=>window.RiverObservationEvidence.signature(g)));
+   if(key===detailSignature)return;
+   detailSignature=key;paintDetail(projected,loc,loading);
+ }
+ document.addEventListener("visibilitychange",()=>{if(!document.hidden)refreshDetailEvidence();});
+ window.addEventListener("pageshow",refreshDetailEvidence);window.addEventListener("focus",refreshDetailEvidence);
+ setInterval(refreshDetailEvidence,60000);
+ function paintDetail(d,loc,loading){
    document.getElementById("result").hidden=false;
    document.getElementById("river-list-panel").hidden=true;
    document.getElementById("river-detail").hidden=false;
@@ -745,7 +763,7 @@ document.addEventListener("DOMContentLoaded",function(){
      return;
    }
    const comparison=first.historical_daily_flow?(first.historical_comparison||historyComparison(first)):null,wt=sensor(first,"water_temperature");
-   const pieces=[d.selected_site?.river_name||prettyStation(first.name),comparison?.label||"Current conditions",first.trend_label];if(wt)pieces.push(temp(wt.value));
+   const pieces=[d.selected_site?.river_name||prettyStation(first.name),first.fresh?(comparison?.label||"Current discharge"):"Current discharge unavailable or expired",first.trend_label];if(wt)pieces.push(temp(wt.value));
    document.getElementById("selected-answer").textContent=pieces.filter(Boolean).join(" · ");
    document.getElementById("selected-river-label").textContent=prettyStation(first.name);
    document.getElementById("primary-gauge").innerHTML=gaugeCard(first,loading,d);
@@ -754,7 +772,7 @@ document.addEventListener("DOMContentLoaded",function(){
    if(first.nwps)contextBits.push("NOAA river forecast");
    if(d.weather)contextBits.push("NWS weather");
    document.getElementById("forecast-pill").textContent=loading?"Loading history + forecast context":(contextBits.length?contextBits.join(" + ")+" loaded":"USGS observation · optional forecast context unavailable");
-   document.getElementById("updated").textContent=d.disclaimer+" Retrieved "+N.fmtDate(d.retrieved_at)+".";
+   document.getElementById("updated").textContent=d.disclaimer+" Retrieved "+N.fmtDate(d.retrieved_at)+". Individual USGS measurements expire after three hours. "+(!first.fresh?"Current discharge withheld; select the station again to refresh.":"");
  }
  async function loadContext(d,loc,requestId){
    const id=d.gauges?.[0]?.id;
