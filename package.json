@@ -10,6 +10,6 @@
     "node": "22.x"
   },
   "dependencies": {
-    "@izworskic/national-outdoor-core": "github:izworskic/national-outdoor-core#v1.0.0"
+    "@izworskic/national-outdoor-core": "github:izworskic/national-outdoor-core#e905adefd085424f827d545f84694fbddd7c0c74"
   }
 }

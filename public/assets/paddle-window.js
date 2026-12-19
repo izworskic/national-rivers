@@ -5,13 +5,13 @@
 })(typeof window !== "undefined" ? window : null, function () {
   "use strict";
   function numeric(value, min, max) {
-    if (value === null || value === undefined || value === "") return null;
+    if (value === null || value === undefined || typeof value !== "number" && (typeof value !== "string" || !value.trim())) return null;
     const n = Number(value);
     return Number.isFinite(n) && n >= min && n <= max ? n : null;
   }
   function currentObservation(gauge, now) {
     const t = Date.parse(gauge?.measured_at || "");
-    return Number.isFinite(t) && t <= now + 600000 && now - t <= 3 * 3600000;
+    return Number.isFinite(t) && t <= now && now - t <= 3 * 3600000;
   }
   function compareFlow(flow, stats) {
     if (flow === null || !stats) return "unknown";

@@ -1,8 +1,8 @@
 const {
   finite,
-  freshness,
   sourceMeta,
 } = require("@izworskic/national-outdoor-core");
+const obs = require("@izworskic/national-outdoor-core/observations/v1");
 const siteIndex = require("../public/data/national-usgs-streamflow-sites.json");
 
 const CONTINUOUS = "https://api.waterdata.usgs.gov/ogcapi/v0/collections/continuous/items";
@@ -134,10 +134,11 @@ function modernTimeSeries(payload) {
     const id = String(row.monitoring_location_id || "").replace(/^USGS-/, "");
     const parameter = String(row.parameter_code || "");
     const time = row.time;
-    const value = finite(row.value);
-    if (!/^\d{5,15}$/.test(id) || !/^\d{5}$/.test(parameter) || value == null || !Date.parse(time || "")) continue;
-    const seriesId = row.time_series_id || row.timeseries_id || "";
-    const key = `${id}|${parameter}|${seriesId}`;
+    const value = obs.number(row.value);
+    if (!/^\d{5,15}$/.test(id) || !/^\d{5}$/.test(parameter) || value == null || obs.instant(time) === null) continue;
+    if (parameter === PARAMETERS.discharge && !obs.isCfs(row.unit_of_measure)) continue;
+    const seriesId = row.time_series_id ?? row.timeseries_id ?? "";
+    const key = JSON.stringify([id, parameter, seriesId, row.unit_of_measure]);
     if (!grouped.has(key)) {
       grouped.set(key, {
         sourceInfo: { siteCode: [{ value: id }] },
@@ -172,19 +173,26 @@ function description(series) {
 function siteId(series) {
   return series.sourceInfo?.siteCode?.[0]?.value || null;
 }
-function validPoints(series) {
-  return (series.values?.[0]?.value || [])
-    .map((point) => ({ value: finite(point.value), time: point.dateTime, qualifiers: point.qualifiers || [] }))
-    .filter((point) => point.value != null && point.value !== -999999 && Date.parse(point.time));
+function validPoints(series, now) {
+  const rows = (series.values || []).flatMap(group => group?.value || []).map(point => ({
+    value: point?.value, time: point?.dateTime, qualifiers: point?.qualifiers || [],
+  }));
+  // Signed discharge occurs on reversing rivers. Retain the reported reading.
+  return obs.samples(rows, now, { missing: [-9999, -99999, -999999] });
 }
-function atAgo(points, hours, referenceTime = null) {
-  if (!points.length) return null;
-  const reference = Date.parse(referenceTime || points.at(-1)?.time || "");
-  if (!Number.isFinite(reference)) return null;
-  const target = reference - hours * 3600000;
-  return points.reduce((best, point) =>
-    !best || Math.abs(Date.parse(point.time) - target) < Math.abs(Date.parse(best.time) - target) ? point : best, null);
+function selectedSeries(payload, sites, now) {
+  const groups = new Map();
+  for (const series of modernTimeSeries(payload)) {
+    if (!sites.has(siteId(series))) continue;
+    const parameter = code(series);
+    if (parameter === PARAMETERS.discharge && unit(series) != null && !obs.isCfs(unit(series))) continue;
+    const key = siteId(series) + "|" + parameter;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push({ series, points: validPoints(series, now) });
+  }
+  return [...groups.values()].map(obs.latestSeries).filter(Boolean);
 }
+const atAgo = obs.priorAt;
 function sampleSeries(points, maxPoints = 32, transform = (value) => value) {
   const normalized = points.map((point) => ({ time: point.time, value: transform(point.value) }))
     .filter((point) => Number.isFinite(point.value));
@@ -192,13 +200,9 @@ function sampleSeries(points, maxPoints = 32, transform = (value) => value) {
   const step = Math.ceil(normalized.length / maxPoints);
   return normalized.filter((_, index) => index % step === 0 || index === normalized.length - 1);
 }
-function changePercent(current, prior) {
-  const a = finite(current), b = finite(prior);
-  if (a == null || b == null || b === 0) return null;
-  return Math.round(((a - b) / Math.abs(b)) * 100);
-}
+const changePercent = obs.percent;
 function changeAbsolute(current, prior, decimals = 2) {
-  const a = finite(current), b = finite(prior);
+  const a = obs.number(current), b = obs.number(prior);
   if (a == null || b == null) return null;
   const factor = 10 ** decimals;
   return Math.round((a - b) * factor) / factor;
@@ -211,7 +215,7 @@ function toFahrenheit(value, unitCode) {
   return Math.round((n * 9 / 5 + 32) * 10) / 10;
 }
 function sensorSummary(series, options = {}) {
-  const points = validPoints(series);
+  const points = options.points || validPoints(series, Date.now());
   if (!points.length) return null;
   const transform = options.transform || ((value) => value);
   const converted = points.map((point) => ({ ...point, converted: transform(point.value) }))
@@ -234,12 +238,12 @@ function sensorSummary(series, options = {}) {
   return summary;
 }
 function trendLabel(percent) {
-  const value = finite(percent);
+  const value = obs.number(percent);
   if (value == null) return "Trend unavailable";
   if (Math.abs(value) < 3) return "Roughly steady";
   return value > 0 ? "Rising" : "Falling";
 }
-function normalize(payload, sites) {
+function normalize(payload, sites, now = Date.now()) {
   const by = new Map(sites.map((site) => [site.id, {
     ...site,
     discharge_cfs: null,
@@ -265,11 +269,8 @@ function normalize(payload, sites) {
     qualifiers: [],
   }]));
 
-  for (const series of modernTimeSeries(payload)) {
+  for (const { series, points } of selectedSeries(payload, by, now)) {
     const id = siteId(series);
-    if (!by.has(id)) continue;
-    const points = validPoints(series);
-    if (!points.length) continue;
     const last = points.at(-1);
     const gauge = by.get(id);
     if (!gauge.latest_observed_at || Date.parse(last.time) > Date.parse(gauge.latest_observed_at)) gauge.latest_observed_at = last.time;
@@ -283,8 +284,10 @@ function normalize(payload, sites) {
       const old24 = atAgo(points, 24, last.time);
       gauge.flow_6h_ago = old6?.value ?? null;
       gauge.flow_24h_ago = old24?.value ?? null;
-      gauge.trend_percent_6h = changePercent(last.value, old6?.value);
-      gauge.trend_percent_24h = changePercent(last.value, old24?.value);
+      gauge.flow_6h_at = old6?.time ?? null;
+      gauge.flow_24h_at = old24?.time ?? null;
+      gauge.trend_percent_6h = last.value < 0 ? null : changePercent(last.value, old6?.value);
+      gauge.trend_percent_24h = last.value < 0 ? null : changePercent(last.value, old24?.value);
       gauge.flow_series_24h = sampleSeries(points);
     }
     if (parameter === PARAMETERS.gageHeight) {
@@ -295,22 +298,22 @@ function normalize(payload, sites) {
       gauge.stage_series_24h = sampleSeries(points);
     }
     if (parameter === PARAMETERS.waterTemperature) {
-      const summary = sensorSummary(series, { transform: (value) => toFahrenheit(value, unit(series)), unit: "°F", decimals: 1 });
+      const summary = sensorSummary(series, { points, transform: (value) => toFahrenheit(value, unit(series)), unit: "°F", decimals: 1 });
       gauge.sensors.water_temperature = summary;
       gauge.water_temp_f = summary?.value ?? null;
       if(summary)gauge.observation_times.water_temp_f=summary.measured_at;
     }
     if (parameter === PARAMETERS.turbidity) {
-      gauge.sensors.turbidity = sensorSummary(series, { percentChange: true, decimals: 2 });
+      gauge.sensors.turbidity = sensorSummary(series, { points, percentChange: true, decimals: 2 });
     }
     if (parameter === PARAMETERS.dissolvedOxygen) {
-      gauge.sensors.dissolved_oxygen = sensorSummary(series, { decimals: 2 });
+      gauge.sensors.dissolved_oxygen = sensorSummary(series, { points, decimals: 2 });
     }
     if (parameter === PARAMETERS.specificConductance) {
-      gauge.sensors.specific_conductance = sensorSummary(series, { decimals: 1 });
+      gauge.sensors.specific_conductance = sensorSummary(series, { points, decimals: 1 });
     }
     if (parameter === PARAMETERS.ph) {
-      gauge.sensors.ph = sensorSummary(series, { decimals: 2 });
+      gauge.sensors.ph = sensorSummary(series, { points, decimals: 2 });
     }
     gauge.qualifiers = [...new Set([...gauge.qualifiers, ...last.qualifiers])];
   }
@@ -318,7 +321,9 @@ function normalize(payload, sites) {
   return [...by.values()]
     .filter((gauge) => gauge.discharge_cfs != null)
     .map((gauge) => {
-      const age = freshness(gauge.measured_at, 180);
+      const age_minutes = obs.ageMinutes(gauge.measured_at, now);
+      const stale = age_minutes == null || age_minutes > 180;
+      const age = { age_minutes, stale, status: stale ? "stale" : "current" };
       const availableSensors = Object.entries(gauge.sensors)
         .filter(([, value]) => value)
         .map(([key]) => key);
